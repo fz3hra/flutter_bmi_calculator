@@ -1,8 +1,13 @@
-import 'dart:async';
+import 'dart:convert';
+
+import 'package:firebase_ai/firebase_ai.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_ai_toolkit/flutter_ai_toolkit.dart';
+import 'package:flutter_bmi_calculator/ai/tools.dart';
 import 'package:flutter_bmi_calculator/widgets/profile_store.dart';
 import 'package:gap/gap.dart';
-import 'package:flutter_bmi_calculator/ai/app_agent.dart';
+// ⛔️ AppAgent no longer needed
+// import 'package:flutter_bmi_calculator/ai/app_agent.dart';
 import 'package:flutter_bmi_calculator/extensions.dart';
 import 'package:flutter_bmi_calculator/models/user_profile.dart';
 import 'package:flutter_bmi_calculator/result_screen.dart';
@@ -25,9 +30,9 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
   late final TextEditingController weightController;
   late final TextEditingController heightController;
 
-  late final AppAgent _agent;
-  Profile _profile = Profile();
+  late final FirebaseProvider _coachProvider;
 
+  Profile _profile = Profile();
   String _aiTips = '';
 
   @override
@@ -43,38 +48,30 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
       _profile = widget.initialProfile!;
     }
 
-    if (widget.initialProfile != null) {
-      _profile = widget.initialProfile!;
-    }
+    // TODO:
+    _coachProvider = FirebaseProvider(
+      model: FirebaseAI.googleAI().generativeModel(
+        model: 'gemini-2.5-flash',
+        systemInstruction: Content.system('''
+        You are "Your BMI Buddy"—a friendly, concise wellness coach.
 
-    _agent = AppAgent(
-      getProfile: () => _profile,
-      saveProfile: (p) async {
-        setState(() => _profile = p);
-        await ProfileStore.write(p);
-      },
-      saveGoal: (goalId, goalText) async {
-        debugPrint('Saved goal: $goalId -> $goalText');
-        // TODO: persist (Hive/Firestore)
-      },
-      savePlan: (plan) async {
-        debugPrint(
-          'Saved plan: ${plan.planId} with ${plan.actions.length} actions',
-        );
-        // TODO: persist
-      },
-      saveDaily:
-          ({double? weightKg, int? waterMl, int? steps, int? mood1to5}) async {
-            debugPrint(
-              'Daily log -> weight:$weightKg water:$waterMl steps:$steps mood:$mood1to5',
-            );
-            // TODO: persist DailyLog
-          },
-      scheduleReminder: (title, body, whenIso) async {
-        debugPrint('Schedule reminder: $title @ $whenIso\n$body');
-        // TODO: implement with flutter_local_notifications / Cloud Functions
-      },
-    )..initialize();
+        - Always personalise using the BMI + profile info included in the prompt.
+        - Never give diagnoses, medications, or strict calorie numbers.
+        - If BMI is very low or very high, gently suggest seeing a doctor or dietician.
+        - Focus on small, practical lifestyle suggestions (movement, sleep, hydration, habits).
+        - Keep answers short and encouraging.
+        '''),
+        tools: [
+          Tool.functionDeclarations([
+            setUserContextTool,
+            storeGoalTool,
+            storePlanTool,
+            logDailyTool,
+            scheduleReminderTool,
+          ]),
+        ],
+      ),
+    );
   }
 
   @override
@@ -85,6 +82,29 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
   }
 
   // ---------- helpers ----------
+
+  // TODO
+  Future<String> _askCoachWithContext(String userMessage) async {
+    final profileJson = jsonEncode(_profile.toJson());
+
+    final prompt =
+        '''
+    Here is the user's BMI profile in JSON:
+
+    $profileJson
+
+    Use it to personalise your advice. 
+    If "bmi_value" and "bmi_category" exist, DO NOT ask again for height or weight.
+
+    User message:
+    $userMessage
+    ''';
+
+    final stream = _coachProvider.sendMessageStream(prompt);
+    final response = await stream.join();
+
+    return response.trim();
+  }
 
   double? _parseNum(String text) {
     if (text.trim().isEmpty) return null;
@@ -123,26 +143,22 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
     });
 
     await ProfileStore.write(_profile);
-    await _agent.pushContextToAgent();
   }
 
-  // Open the Coach panel; push context & preload tips if possible
+  // coach uses AI Toolkit for interaction with users
+  // TODO:
   Future<void> _openAgentPanel() async {
     if (!mounted) return;
 
     // Ensure profile reflects current fields if user hasn't tapped Calculate yet
     await _ensureProfileFromInputs();
 
-    // 1) Push latest profile so agent "knows" the user
-    await _agent.pushContextToAgent();
-
-    // 2) Preload tips if BMI exists and no tips cached
+    // Preload tips if BMI exists and no tips cached
     if (_aiTips.isEmpty &&
         _profile.bmiValue != null &&
         _profile.bmiCategory != null) {
-      final tips = await _agent.adviseForBmi(
-        bmi: _profile.bmiValue!,
-        category: _profile.bmiCategory!,
+      final tips = await _askCoachWithContext(
+        'Give me 3–5 simple, low-risk tips based on my current BMI and profile, and suggest 1–2 weekly goals.',
       );
       setState(() => _aiTips = tips);
     }
@@ -161,9 +177,7 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
               ? 'Hi! I can suggest tips, set goals, draft a weekly plan, or log your day.'
               : _aiTips,
           onSend: (msg) async {
-            final reply = await _agent.talkWithAutoContext(
-              msg,
-            ); // <-- use the new helper
+            final reply = await _askCoachWithContext(msg);
             setState(() => _aiTips = reply);
             return reply;
           },
@@ -180,7 +194,7 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
 
     return Scaffold(
       floatingActionButton: FloatingActionButton.extended(
-        backgroundColor: Color(0xFF1B98E1),
+        backgroundColor: const Color(0xFF1B98E1),
         onPressed: () {
           if (!hasBmi) {
             ScaffoldMessenger.of(context).showSnackBar(
@@ -258,7 +272,6 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
                             );
                           });
                           await ProfileStore.write(_profile);
-                          await _agent.pushContextToAgent();
 
                           if (!mounted) return;
                           Navigator.push(
